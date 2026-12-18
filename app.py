@@ -1,170 +1,483 @@
-import re
+import io
+import pickle
 from pathlib import Path
+from typing import Any, Optional, Tuple
 
-import joblib
-import pandas as pd
 import streamlit as st
 
+# ---------------------------------------------------------------------------
+# Page Config & Styling
+# ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="Spam Guard AI | Email Classifier",
+    page_title="SpamGuard-SMS | Intelligence Dashboard",
     page_icon="🛡️",
     layout="wide",
+    initial_sidebar_state="expanded",
 )
 
-MODEL_PATH = Path(__file__).resolve().parent / "spam_detection_model.pkl"
+CUSTOM_CSS = """
+<style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
+    html, body, [class*="css"] {
+        font-family: 'Inter', sans-serif;
+    }
 
-def clean_text(text: str) -> str:
-    text = str(text).lower()
-    text = re.sub(r"https?://\S+|www\.\S+", " URL ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    .main .block-container {
+        padding-top: 2rem;
+        padding-bottom: 3rem;
+        max-width: 1220px;
+    }
 
+    /* Header Banner */
+    .hero-card {
+        background: linear-gradient(135deg, #0f172a 0%, #1e293b 60%, #0f2942 100%);
+        border: 1px solid rgba(148, 163, 184, 0.2);
+        border-radius: 16px;
+        padding: 24px 28px;
+        margin-bottom: 22px;
+        color: #f8fafc;
+    }
+    .hero-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: rgba(56, 189, 248, 0.14);
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        color: #7dd3fc;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 4px 10px;
+        border-radius: 999px;
+        margin-bottom: 10px;
+        letter-spacing: 0.02em;
+    }
+    .hero-title {
+        font-size: 28px;
+        font-weight: 700;
+        margin: 0 0 6px 0;
+        letter-spacing: -0.02em;
+    }
+    .hero-sub {
+        color: #cbd5e1;
+        font-size: 14.5px;
+        margin: 0;
+    }
 
-@st.cache_resource
-def load_model(path: Path):
-    if not path.exists():
-        return None, f"Model file not found at: {path}"
-    try:
-        return joblib.load(path), None
-    except Exception as exc:
-        return None, str(exc)
+    /* Result Cards */
+    .result-card {
+        border-radius: 14px;
+        padding: 22px;
+        border: 1px solid;
+        margin-bottom: 14px;
+    }
+    .result-spam {
+        background: rgba(239, 68, 68, 0.10);
+        border-color: rgba(239, 68, 68, 0.45);
+    }
+    .result-ham {
+        background: rgba(16, 185, 129, 0.10);
+        border-color: rgba(16, 185, 129, 0.45);
+    }
+    .result-label-spam {
+        color: #f87171;
+        font-size: 22px;
+        font-weight: 700;
+        margin: 0 0 6px 0;
+    }
+    .result-label-ham {
+        color: #34d399;
+        font-size: 22px;
+        font-weight: 700;
+        margin: 0 0 6px 0;
+    }
+    .result-desc {
+        color: #cbd5e1;
+        font-size: 13.5px;
+        margin: 0;
+        line-height: 1.5;
+    }
 
+    /* Signal chips */
+    .chip-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 10px;
+    }
+    .chip {
+        font-size: 12px;
+        padding: 4px 10px;
+        border-radius: 8px;
+        background: rgba(148, 163, 184, 0.12);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        color: #e2e8f0;
+    }
 
-model, model_error = load_model(MODEL_PATH)
+    /* Subtle panel */
+    .panel {
+        background: rgba(15, 23, 42, 0.55);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        border-radius: 14px;
+        padding: 18px 20px;
+    }
 
+    /* Primary CTA */
+    div.stButton > button[kind="primary"] {
+        background: linear-gradient(90deg, #0284c7, #0ea5e9);
+        color: #ffffff;
+        border: none;
+        font-weight: 600;
+        border-radius: 10px;
+        padding: 0.65rem 1.2rem;
+    }
+    div.stButton > button[kind="primary"]:hover {
+        filter: brightness(1.08);
+    }
+</style>
+"""
+st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+
+# ---------------------------------------------------------------------------
+# Sample SMS Messages
+# ---------------------------------------------------------------------------
 SAMPLES = {
-    "None": ("", ""),
-    "Spam Sample": (
-        "URGENT: Claim your $1,000 reward",
-        "Congratulations! You won a prize. Click http://bit.ly/claim-now and verify your account immediately.",
+    "None": "",
+    "Spam — Prize / OTP Scam": (
+        "URGENT! You won a $1,000 Walmart gift card. Claim now at "
+        "http://bit.ly/claim-prize or reply STOP to opt out."
     ),
-    "Ham Sample": (
-        "Sprint review notes",
-        "Hi team, attached are today's meeting notes and action items. Please share any feedback before tomorrow.",
+    "Spam — Bank Alert Bait": (
+        "Security Alert: Your account is temporarily locked. Verify your "
+        "PIN immediately at https://secure-verify-sms.example/login"
+    ),
+    "Ham — Daily Check-in": (
+        "Hey! Are we still meeting at the library around 2 PM to review "
+        "the graduation project slides?"
+    ),
+    "Ham — Delivery Update": (
+        "Your package from Cairo Hub is out for delivery today between "
+        "3 PM and 5 PM. No reply needed."
     ),
 }
 
+# ---------------------------------------------------------------------------
+# Model Loading
+# ---------------------------------------------------------------------------
+MODEL_CANDIDATES = [
+    "spam_detection_model.pkl",
+    "sms_spam_model.pkl",
+    "model.pkl",
+]
+
+
+def _unwrap_model(obj: Any) -> Tuple[Any, Optional[Any]]:
+    """Support either a sklearn Pipeline/estimator or a dict containing model/vectorizer."""
+    if isinstance(obj, dict):
+        model = obj.get("model") or obj.get("estimator") or obj.get("classifier")
+        vectorizer = obj.get("vectorizer") or obj.get("tfidf")
+        return model, vectorizer
+    return obj, None
+
+
+@st.cache_resource(show_spinner="Loading Linear SVM SMS model...")
+def load_model_bundle() -> Tuple[Optional[Any], Optional[Any], Optional[str]]:
+    for name in MODEL_CANDIDATES:
+        path = Path(name)
+        if path.exists():
+            try:
+                with open(path, "rb") as f:
+                    raw = pickle.load(f)
+                model, vectorizer = _unwrap_model(raw)
+                if model is None:
+                    return None, None, f"'{name}' loaded, but no estimator key was found."
+                return model, vectorizer, None
+            except Exception as exc:
+                return None, None, f"Failed to load '{name}': {exc}"
+    return None, None, "Model file not found in repository root (expected spam_detection_model.pkl)."
+
+
+def _prepare_input(text: str, vectorizer: Optional[Any]) -> Any:
+    if vectorizer is not None:
+        return vectorizer.transform([text])
+    return [text]
+
+
+def _normalize_label(pred: Any) -> Tuple[bool, str]:
+    """Return (is_spam, display_label)."""
+    if isinstance(pred, (int, float)):
+        is_spam = int(pred) == 1
+    else:
+        s = str(pred).strip().lower()
+        is_spam = s in {"spam", "1", "true", "junk", "malicious"}
+    return is_spam, ("SPAM" if is_spam else "HAM (Legitimate)")
+
+
+def predict_sms(
+    text: str, model: Any, vectorizer: Optional[Any]
+) -> Tuple[bool, str, Optional[float], str]:
+    features = _prepare_input(text, vectorizer)
+    pred = model.predict(features)[0]
+    is_spam, label = _normalize_label(pred)
+
+    score: Optional[float] = None
+    metric_kind = "Model Output"
+    if hasattr(model, "predict_proba"):
+        try:
+            probs = model.predict_proba(features)[0]
+            score = float(max(probs))
+            metric_kind = "Confidence"
+        except Exception:
+            pass
+    if score is None and hasattr(model, "decision_function"):
+        try:
+            margin = float(model.decision_function(features)[0])
+            score = margin
+            metric_kind = "SVM Margin"
+        except Exception:
+            pass
+
+    return is_spam, label, score, metric_kind
+
+
+def extract_signals(text: str) -> list[str]:
+    lower = text.lower()
+    signals = []
+    if "http://" in lower or "https://" in lower or "www." in lower or "bit.ly" in lower:
+        signals.append("Contains URL / Shortlink")
+    if any(k in lower for k in ["free", "win", "won", "prize", "claim", "urgent", "verify", "otp", "pin", "gift"]):
+        signals.append("Promotional / Urgency Keywords")
+    if any(ch.isdigit() for ch in text) and len(text) < 180:
+        signals.append("Numeric / Code Pattern")
+    if text.count("!") >= 2 or (len(text) > 12 and sum(c.isupper() for c in text) / len(text) > 0.35):
+        signals.append("Emphasis / ALL-CAPS")
+    return signals or ["Standard Text Structure"]
+
+
+# ---------------------------------------------------------------------------
 # Sidebar
+# ---------------------------------------------------------------------------
 with st.sidebar:
-    st.title("🛡️ Spam Guard AI")
-    st.caption("Linear SVM Email & Message Classifier")
+    st.markdown("### 🛡️ SpamGuard-SMS")
+    st.caption("SMS Spam Intelligence • Linear SVM")
     st.divider()
 
     selected_sample = st.radio(
-        "Quick test samples",
+        "Quick SMS Test Samples",
         list(SAMPLES.keys()),
         index=0,
     )
-    if st.button("Apply sample", use_container_width=True):
-        subj, body = SAMPLES[selected_sample]
-        st.session_state["subject_input"] = subj
-        st.session_state["body_input"] = body
+    if st.button("Load Sample into Editor", use_container_width=True):
+        st.session_state["sms_input"] = SAMPLES[selected_sample]
 
     st.divider()
-    st.markdown("**Model & Pipeline**")
-    st.write("- **Estimator:** Linear SVM")
-    st.write("- **Cleaning:** Lowercase, URL token, whitespace normalization")
-    st.write("- **Status:** Ready" if model is not None else "- **Status:** Blocked / Unavailable")
-
-# Header
-st.title("🛡️ Spam Email Detection Dashboard")
-st.write("Classify emails or messages as **Spam** or **Ham (Not Spam)** with a clean inference workflow.")
-
-if model_error is not None:
-    st.warning(
-        "Model could not be loaded in this environment (often caused by OS Application Control / DLL policies locally). "
-        "Deployment on Streamlit Cloud usually bypasses local Windows restrictions."
+    st.markdown("**Pipeline Architecture**")
+    st.markdown(
+        "- **Classifier:** Linear SVM\n"
+        "- **Domain:** SMS Text Messages\n"
+        "- **Runtime:** Cloud Inference\n"
+        "- **Modes:** Single SMS & Batch CSV"
     )
-    with st.expander("Technical error details"):
-        st.code(model_error, language="text")
 
-st.session_state.setdefault("subject_input", "")
-st.session_state.setdefault("body_input", "")
+model, vectorizer, load_err = load_model_bundle()
 
-tab_single, tab_batch, tab_about = st.tabs(["✉️ Single Email", "📂 Batch CSV", "ℹ️ Model Info"])
+# ---------------------------------------------------------------------------
+# Header
+# ---------------------------------------------------------------------------
+st.markdown(
+    """
+    <div class="hero-card">
+        <div class="hero-badge">● SMS CLASSIFICATION ENGINE</div>
+        <div class="hero-title">SpamGuard-SMS Dashboard</div>
+        <p class="hero-sub">
+            Real-time SMS spam detection powered by a Linear SVM pipeline — built for single-message triage,
+            CSV batch audits, and transparent model inspection.
+        </p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
+if load_err:
+    st.error(f"Model initialization issue: {load_err}")
+    st.stop()
+
+# Top KPI strip
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("Target Channel", "SMS")
+k2.metric("Estimator", "Linear SVM")
+k3.metric("Vectorizer", "Embedded / Pipeline" if vectorizer is None else "TF-IDF")
+k4.metric("System Status", "Online")
+
+st.markdown("")
+
+# ---------------------------------------------------------------------------
+# Tabs
+# ---------------------------------------------------------------------------
+tab_single, tab_batch, tab_model = st.tabs(
+    ["💬 Single SMS Scanner", "📁 Batch CSV Audit", "🧠 Model & Architecture"]
+)
+
+# --- Tab 1: Single SMS ---
 with tab_single:
-    left, right = st.columns([1.35, 1], gap="large")
+    col_input, col_result = st.columns([1.25, 1], gap="large")
 
-    with left:
-        st.text_input("Subject (optional)", key="subject_input", placeholder="e.g., Account verification")
-        st.text_area(
-            "Email / Message Body",
-            key="body_input",
-            height=210,
-            placeholder="Paste email text here...",
+    with col_input:
+        st.markdown("#### Compose / Paste SMS")
+        default_text = st.session_state.get("sms_input", "")
+        sms_text = st.text_area(
+            "SMS Message Content",
+            value=default_text,
+            height=190,
+            placeholder="Paste an incoming SMS message here (e.g., bank alerts, promo links, personal texts)...",
+            label_visibility="collapsed",
         )
-        run_btn = st.button("Analyze Message", type="primary", use_container_width=True)
+        st.session_state["sms_input"] = sms_text
 
-    with right:
-        st.subheader("Prediction")
-        if run_btn:
-            body_val = st.session_state["body_input"].strip()
-            subj_val = st.session_state["subject_input"].strip()
-            if not body_val:
-                st.info("Please enter a message first.")
-            elif model is None:
-                st.error("Cannot run prediction because the model is not loaded.")
+        meta_col1, meta_col2 = st.columns(2)
+        meta_col1.caption(f"Characters: {len(sms_text)}")
+        meta_col2.caption(f"Words: {len(sms_text.split()) if sms_text.strip() else 0}")
+
+        btn_col1, btn_col2 = st.columns([2, 1])
+        analyze_clicked = btn_col1.button(
+            "Analyze SMS", type="primary", use_container_width=True
+        )
+        if btn_col2.button("Clear", use_container_width=True):
+            st.session_state["sms_input"] = ""
+            st.rerun()
+
+    with col_result:
+        st.markdown("#### Classification Verdict")
+        if analyze_clicked:
+            cleaned = sms_text.strip()
+            if not cleaned:
+                st.warning("Please enter or select an SMS message before running classification.")
             else:
-                combined = f"{subj_val} {body_val}" if subj_val else body_val
-                cleaned = clean_text(combined)
-                pred = model.predict([cleaned])[0]
-                label = str(pred).strip().lower()
+                try:
+                    is_spam, label, score, metric_kind = predict_sms(
+                        cleaned, model, vectorizer
+                    )
+                    card_cls = "result-spam" if is_spam else "result-ham"
+                    label_cls = "result-label-spam" if is_spam else "result-label-ham"
+                    verdict_note = (
+                        "High likelihood of unsolicited promotional, phishing, or deceptive SMS content."
+                        if is_spam
+                        else "Message aligns with normal conversational or transactional SMS patterns."
+                    )
+                    st.markdown(
+                        f"""
+                        <div class="result-card {card_cls}">
+                            <div class="{label_cls}">{"🚨 " if is_spam else "✅ "}{label}</div>
+                            <p class="result-desc">{verdict_note}</p>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
 
-                if label == "spam":
-                    st.error("🚨 **SPAM** — High likelihood of unwanted or phishing content.")
-                else:
-                    st.success("✅ **HAM (Not Spam)** — Appears to be a legitimate message.")
+                    if score is not None:
+                        if metric_kind == "Confidence":
+                            st.progress(min(max(score, 0.0), 1.0), text=f"Model Confidence: {score:.1%}")
+                        else:
+                            st.metric("Linear SVM Decision Margin", f"{score:+.3f}")
+                            st.caption("Positive/negative sign reflects the learned separating hyperplane.")
 
-                if hasattr(model, "predict_proba"):
-                    probs = model.predict_proba([cleaned])[0]
-                    st.metric("Confidence", f"{max(probs) * 100:.1f}%")
-                elif hasattr(model, "decision_function"):
-                    margin = float(model.decision_function([cleaned])[0])
-                    st.metric("SVM Decision Margin", f"{margin:.3f}")
+                    signals = extract_signals(cleaned)
+                    chips_html = "".join(f'<span class="chip">{s}</span>' for s in signals)
+                    st.markdown("**Heuristic Signals Detected**")
+                    st.markdown(f'<div class="chip-row">{chips_html}</div>', unsafe_allow_html=True)
 
-                with st.expander("Cleaned text sent to model"):
-                    st.code(cleaned, language="text")
+                except Exception as exc:
+                    st.error(f"Inference failed: {exc}")
         else:
-            st.caption("Click **Analyze Message** to see the classification result.")
+            st.markdown(
+                """
+                <div class="panel">
+                    <p style="color:#94a3b8; margin:0; font-size:14px;">
+                        Enter an SMS on the left and click <strong>Analyze SMS</strong> to inspect the verdict,
+                        decision margin, and surface risk signals.
+                    </p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
+# --- Tab 2: Batch CSV ---
 with tab_batch:
-    st.subheader("Batch CSV Classification")
-    uploaded = st.file_uploader("Upload CSV file", type=["csv"])
+    st.markdown("#### Batch SMS Classification")
+    st.caption("Upload a CSV file containing SMS messages. You can pick which column holds the text.")
+
+    uploaded = st.file_uploader("Upload CSV", type=["csv"])
     if uploaded is not None:
+        try:
+            import pandas as pd  # Imported lazily inside batch tab
+        except ImportError as exc:
+            st.error(f"pandas is unavailable in this environment: {exc}")
+            st.stop()
+
         df = pd.read_csv(uploaded)
-        col_name = st.selectbox("Select text column", df.columns)
-        if st.button("Run Batch Prediction", type="primary"):
-            if model is None:
-                st.error("Cannot run batch prediction because the model is not loaded.")
-            else:
-                cleaned_list = df[col_name].fillna("").map(clean_text).tolist()
-                preds = model.predict(cleaned_list)
+        if df.empty:
+            st.warning("The uploaded CSV file is empty.")
+        else:
+            text_col = st.selectbox("Select SMS text column", options=list(df.columns))
+            if st.button("Run Batch Classification", type="primary"):
+                messages = df[text_col].fillna("").astype(str).tolist()
+                preds = []
+                margins = []
+
+                with st.spinner(f"Classifying {len(messages)} SMS messages..."):
+                    for msg in messages:
+                        if not msg.strip():
+                            preds.append("EMPTY")
+                            margins.append(None)
+                            continue
+                        is_spam, _, score, _ = predict_sms(msg, model, vectorizer)
+                        preds.append("SPAM" if is_spam else "HAM")
+                        margins.append(round(score, 4) if score is not None else None)
+
                 out_df = df.copy()
                 out_df["prediction"] = preds
+                if any(m is not None for m in margins):
+                    out_df["score_or_margin"] = margins
 
-                spam_cnt = int((pd.Series(preds).astype(str).str.lower() == "spam").sum())
-                ham_cnt = len(out_df) - spam_cnt
+                spam_count = sum(1 for p in preds if p == "SPAM")
+                ham_count = sum(1 for p in preds if p == "HAM")
+                total_valid = max(spam_count + ham_count, 1)
 
-                c1, c2, c3 = st.columns(3)
-                c1.metric("Total", len(out_df))
-                c2.metric("Spam", spam_cnt)
-                c3.metric("Ham", ham_cnt)
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Total SMS", len(out_df))
+                m2.metric("Spam Detected", spam_count, f"{spam_count / total_valid:.1%}")
+                m3.metric("Legitimate (Ham)", ham_count, f"{ham_count / total_valid:.1%}")
 
-                st.dataframe(out_df.head(50), use_container_width=True)
+                st.dataframe(out_df, use_container_width=True, height=340)
+
+                csv_buf = io.StringIO()
+                out_df.to_csv(csv_buf, index=False)
                 st.download_button(
-                    "Download Predictions CSV",
-                    data=out_df.to_csv(index=False).encode("utf-8"),
-                    file_name="spam_predictions.csv",
+                    "Download Classified CSV",
+                    data=csv_buf.getvalue(),
+                    file_name="spamguard_sms_predictions.csv",
                     mime="text/csv",
+                    use_container_width=True,
                 )
 
-with tab_about:
-    st.markdown(
-        """
-        - **Task:** Binary email classification (`spam` vs `ham`).
-        - **Artifact:** `spam_detection_model.pkl` loaded with `joblib` and cached via `@st.cache_resource`.
-        - **Deliverables:** Includes `app.py`, `requirements.txt`, notebook, `README.md`, and `CONTRIBUTIONS.md`.
-        """
-    )
+# --- Tab 3: Model Info ---
+with tab_model:
+    left, right = st.columns(2, gap="large")
+    with left:
+        st.markdown("#### Model Notes")
+        st.markdown(
+            """
+            - **Task:** Binary SMS classification (`HAM` vs. `SPAM`).
+            - **Algorithm:** Linear Support Vector Machine (Linear SVM), well-suited for high-dimensional sparse text representations.
+            - **Compatibility:** Automatically supports a serialized scikit-learn `Pipeline` or a `(model, vectorizer)` dictionary inside `spam_detection_model.pkl`.
+            """
+        )
+    with right:
+        st.markdown("#### Deployment & Scope")
+        st.markdown(
+            """
+            - **Scope:** Strictly SMS messages (Email/Subject fields removed for domain accuracy).
+            - **Limitations:** Trained on English SMS patterns; multilingual or heavily obfuscated slang may lower precision.
+            - **Evaluation Metrics:** Add your final validation accuracy, precision, recall, and F1-score from the training notebook in `README.md`.
+            """
+        )
