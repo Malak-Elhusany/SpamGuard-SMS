@@ -1,0 +1,9 @@
+id,message,expected_label
+1,"URGENT! You won a $1,000 gift card. Claim now at http://bit.ly/claim-prize",SPAM
+2,"Security Alert: Your account is temporarily locked. Verify your PIN at https://secure-sms.example",SPAM
+3,"Congratulations! Free entry in 2 a wkly comp to win FA Cup final tkts. Text FA to 87121",SPAM
+4,"Hey, are we still meeting at the library at 2 PM to review the project slides?",HAM
+5,"Your delivery from Cairo Hub is out for delivery today between 3 PM and 5 PM.",HAM
+6,"Can you send me the dataset link when you get a chance? Thanks!",HAM
+7,"FINAL NOTICE: Reply STOP or call 09061701461 to claim your cash reward.",SPAM
+8,"Mom called earlier, she said dinner is ready whenever you get home.",HAM
